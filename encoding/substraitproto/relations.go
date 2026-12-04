@@ -724,6 +724,30 @@ func decodeExtensionDef(reg expr.ExtensionRegistry, detail *anypb.Any) (plan.Ext
 	return plan.NewUndecodedExtension(detail), nil
 }
 
+// buildWithValidatedEmit rejects negative or out-of-range RelCommon.emit
+// indices before the relation's RecordType can panic when remapping.
+func buildWithValidatedEmit(common plan.RelCommon, build func(plan.RelCommon) plan.Rel) (plan.Rel, error) {
+	if mapping := common.OutputMapping(); len(mapping) > 0 {
+		for _, idx := range mapping {
+			if idx < 0 {
+				return nil, fmt.Errorf("%w: emit output_mapping index %d must be non-negative",
+					substraitgo.ErrInvalidRel, idx)
+			}
+		}
+		directRel := build(plan.NewRelCommon(common.Hint(), nil, common.GetAdvancedExtension()))
+		if isRecordTypeSupported(directRel) {
+			directCount := directRel.RecordType().FieldCount()
+			for _, idx := range mapping {
+				if idx >= directCount {
+					return nil, fmt.Errorf("%w: emit output_mapping index %d out of range [0, %d)",
+						substraitgo.ErrInvalidRel, idx, directCount)
+				}
+			}
+		}
+	}
+	return build(common), nil
+}
+
 // RelFromProto decodes a relation and all of its inputs from protobuf.
 func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) {
 	switch rel := rel.RelType.(type) {
@@ -802,7 +826,11 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		if err != nil {
 			return nil, err
 		}
-		return build(base), nil
+		return buildWithValidatedEmit(base.common, func(c plan.RelCommon) plan.Rel {
+			b := base
+			b.common = c
+			return build(b)
+		})
 	case *proto.Rel_Filter:
 		input, err := RelFromProto(rel.Filter.Input, reg)
 		if err != nil {
@@ -819,7 +847,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		if rel.Filter.Common != nil {
 			common = relCommonFromProto(rel.Filter.Common)
 		}
-		return plan.NewFilterRel(input, cond, common, advancedExtensionFromProto(rel.Filter.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Filter.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewFilterRel(input, cond, c, advExt)
+		})
 	case *proto.Rel_Fetch:
 		input, err := RelFromProto(rel.Fetch.Input, reg)
 		if err != nil {
@@ -858,7 +889,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		if rel.Fetch.Common != nil {
 			common = relCommonFromProto(rel.Fetch.Common)
 		}
-		return plan.NewFetchRel(input, offset, count, common, advancedExtensionFromProto(rel.Fetch.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Fetch.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewFetchRel(input, offset, count, c, advExt)
+		})
 	case *proto.Rel_Project:
 		input, err := RelFromProto(rel.Project.Input, reg)
 		if err != nil {
@@ -883,7 +917,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		if rel.Project.Common != nil {
 			common = relCommonFromProto(rel.Project.Common)
 		}
-		return plan.NewProjectRel(input, exprs, common, advancedExtensionFromProto(rel.Project.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Project.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewProjectRel(input, exprs, c, advExt)
+		})
 	case *proto.Rel_Aggregate:
 		input, err := RelFromProto(rel.Aggregate.Input, reg)
 		if err != nil {
@@ -937,7 +974,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		}
 
 		common := relCommonFromProto(rel.Aggregate.Common)
-		return plan.NewAggregateRel(input, measures, groupingExpressions, groupingReferences, common, advancedExtensionFromProto(rel.Aggregate.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Aggregate.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewAggregateRel(input, measures, groupingExpressions, groupingReferences, c, advExt)
+		})
 	case *proto.Rel_Sort:
 		input, err := RelFromProto(rel.Sort.Input, reg)
 		if err != nil {
@@ -958,7 +998,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		}
 
 		common := relCommonFromProto(rel.Sort.Common)
-		return plan.NewSortRel(input, sorts, common, advancedExtensionFromProto(rel.Sort.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Sort.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewSortRel(input, sorts, c, advExt)
+		})
 	case *proto.Rel_Set:
 		inputs := make([]plan.Rel, len(rel.Set.Inputs))
 		if len(inputs) < 2 {
@@ -988,7 +1031,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		}
 
 		common := relCommonFromProto(rel.Set.Common)
-		return plan.NewSetRel(inputs, plan.SetOp(rel.Set.Op), common, advancedExtensionFromProto(rel.Set.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Set.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewSetRel(inputs, plan.SetOp(rel.Set.Op), c, advExt)
+		})
 	case *proto.Rel_Cross:
 		left, err := RelFromProto(rel.Cross.Left, reg)
 		if err != nil {
@@ -1001,7 +1047,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		}
 
 		common := relCommonFromProto(rel.Cross.Common)
-		return plan.NewCrossRel(left, right, common, advancedExtensionFromProto(rel.Cross.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Cross.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewCrossRel(left, right, c, advExt)
+		})
 	case *proto.Rel_Join:
 		if plan.JoinType(rel.Join.Type) == plan.JoinTypeUnspecified {
 			return nil, fmt.Errorf("%w: JoinRel must not have unspecified join type", substraitgo.ErrInvalidRel)
@@ -1034,7 +1083,10 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 			}
 		}
 
-		return plan.NewJoinRel(left, right, plan.JoinType(rel.Join.Type), cond, postJoinFilter, common, advancedExtensionFromProto(rel.Join.AdvancedExtension)), nil
+		advExt := advancedExtensionFromProto(rel.Join.AdvancedExtension)
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewJoinRel(left, right, plan.JoinType(rel.Join.Type), cond, postJoinFilter, c, advExt)
+		})
 	case *proto.Rel_HashJoin:
 		left, err := RelFromProto(rel.HashJoin.Left, reg)
 		if err != nil {
@@ -1055,19 +1107,20 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		}
 
 		common := relCommonFromProto(rel.HashJoin.Common)
-		out := plan.NewHashJoinRel(left, right, keys, plan.HashMergeJoinType(rel.HashJoin.Type), nil, common, advancedExtensionFromProto(rel.HashJoin.AdvancedExtension))
-
+		advExt := advancedExtensionFromProto(rel.HashJoin.AdvancedExtension)
+		var postJoinFilter expr.Expression
 		if rel.HashJoin.PostJoinFilter != nil {
 			// Post-filters reference the join's direct output, before emit.
-			base := out.DirectOutputSchema()
-			postJoinFilter, err := ExprFromProto(rel.HashJoin.PostJoinFilter, &base, reg)
+			base := plan.NewHashJoinRel(left, right, keys, plan.HashMergeJoinType(rel.HashJoin.Type), nil, common, advExt).DirectOutputSchema()
+			var err error
+			postJoinFilter, err = ExprFromProto(rel.HashJoin.PostJoinFilter, &base, reg)
 			if err != nil {
 				return nil, fmt.Errorf("error getting post join filter for HashJoinRel: %w", err)
 			}
-			out = plan.NewHashJoinRel(left, right, keys, plan.HashMergeJoinType(rel.HashJoin.Type), postJoinFilter, common, advancedExtensionFromProto(rel.HashJoin.AdvancedExtension))
 		}
-
-		return out, nil
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewHashJoinRel(left, right, keys, plan.HashMergeJoinType(rel.HashJoin.Type), postJoinFilter, c, advExt)
+		})
 	case *proto.Rel_MergeJoin:
 		left, err := RelFromProto(rel.MergeJoin.Left, reg)
 		if err != nil {
@@ -1088,19 +1141,20 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		}
 
 		common := relCommonFromProto(rel.MergeJoin.Common)
-		out := plan.NewMergeJoinRel(left, right, keys, plan.HashMergeJoinType(rel.MergeJoin.Type), nil, common, advancedExtensionFromProto(rel.MergeJoin.AdvancedExtension))
-
+		advExt := advancedExtensionFromProto(rel.MergeJoin.AdvancedExtension)
+		var postJoinFilter expr.Expression
 		if rel.MergeJoin.PostJoinFilter != nil {
 			// Post-filters reference the join's direct output, before emit.
-			base := out.DirectOutputSchema()
-			postJoinFilter, err := ExprFromProto(rel.MergeJoin.PostJoinFilter, &base, reg)
+			base := plan.NewMergeJoinRel(left, right, keys, plan.HashMergeJoinType(rel.MergeJoin.Type), nil, common, advExt).DirectOutputSchema()
+			var err error
+			postJoinFilter, err = ExprFromProto(rel.MergeJoin.PostJoinFilter, &base, reg)
 			if err != nil {
 				return nil, fmt.Errorf("error getting post join filter for MergeJoin: %w", err)
 			}
-			out = plan.NewMergeJoinRel(left, right, keys, plan.HashMergeJoinType(rel.MergeJoin.Type), postJoinFilter, common, advancedExtensionFromProto(rel.MergeJoin.AdvancedExtension))
 		}
-
-		return out, nil
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewMergeJoinRel(left, right, keys, plan.HashMergeJoinType(rel.MergeJoin.Type), postJoinFilter, c, advExt)
+		})
 	case *proto.Rel_Write:
 		input, err := RelFromProto(rel.Write.Input, reg)
 		if err != nil {
@@ -1129,7 +1183,9 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 		default:
 			return nil, fmt.Errorf("%w: WriteRel not supported for optype %v", substraitgo.ErrInvalidRel, rel.Write.Op)
 		}
-		return plan.NewNamedTableWriteRel(tableSchema, plan.WriteOp(rel.Write.Op), input, plan.OutputMode(rel.Write.Output), common, names, advExtension), nil
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewNamedTableWriteRel(tableSchema, plan.WriteOp(rel.Write.Op), input, plan.OutputMode(rel.Write.Output), c, names, advExtension)
+		})
 	case *proto.Rel_ExtensionSingle:
 		input, err := RelFromProto(rel.ExtensionSingle.Input, reg)
 		if err != nil {
@@ -1141,14 +1197,18 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 			return nil, fmt.Errorf("error decoding ExtensionSingle detail: %w", err)
 		}
 		common := relCommonFromProto(rel.ExtensionSingle.Common)
-		return plan.NewExtensionSingleRel(input, definition, common), nil
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewExtensionSingleRel(input, definition, c)
+		})
 	case *proto.Rel_ExtensionLeaf:
 		definition, err := decodeExtensionDef(reg, rel.ExtensionLeaf.Detail)
 		if err != nil {
 			return nil, fmt.Errorf("error decoding ExtensionLeaf detail: %w", err)
 		}
 		common := relCommonFromProto(rel.ExtensionLeaf.Common)
-		return plan.NewExtensionLeafRel(definition, common), nil
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewExtensionLeafRel(definition, c)
+		})
 	case *proto.Rel_ExtensionMulti:
 		inputs := make([]plan.Rel, len(rel.ExtensionMulti.Inputs))
 		var err error
@@ -1164,7 +1224,9 @@ func RelFromProto(rel *proto.Rel, reg expr.ExtensionRegistry) (plan.Rel, error) 
 			return nil, fmt.Errorf("error decoding ExtensionMulti detail: %w", err)
 		}
 		common := relCommonFromProto(rel.ExtensionMulti.Common)
-		return plan.NewExtensionMultiRel(inputs, definition, common), nil
+		return buildWithValidatedEmit(common, func(c plan.RelCommon) plan.Rel {
+			return plan.NewExtensionMultiRel(inputs, definition, c)
+		})
 	case nil:
 		return nil, fmt.Errorf("%w: got nil", substraitgo.ErrInvalidRel)
 	}
